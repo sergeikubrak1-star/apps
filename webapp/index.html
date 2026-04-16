@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>SABY Bot Panel</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="container">
+        <!-- Header -->
+        <header class="header">
+            <h1>🤖 SABY Bot</h1>
+            <div id="status-badge" class="status-badge">⏸ Остановлен</div>
+        </header>
+
+        <!-- Tabs -->
+        <div class="tabs">
+            <button class="tab-btn active" data-tab="settings">⚙️ Настройки</button>
+            <button class="tab-btn" data-tab="comments">📝 Комментарии</button>
+            <button class="tab-btn" data-tab="status">📊 Статус</button>
+        </div>
+
+        <!-- Settings Tab -->
+        <div id="settings" class="tab-content active">
+            <form id="settings-form">
+                <div class="form-group">
+                    <label>👤 Логин СБИС</label>
+                    <input type="text" id="login" name="login" required placeholder="Ваш логин">
+                </div>
+                <div class="form-group">
+                    <label>🔑 Пароль</label>
+                    <input type="password" id="password" name="password" required placeholder="Ваш пароль">
+                </div>
+                <div class="form-group">
+                    <label>📅 Дата начала</label>
+                    <input type="date" id="start-date" name="start_date" required>
+                </div>
+                <div class="form-group">
+                    <label>🖥 Режим браузера</label>
+                    <div class="radio-group">
+                        <label class="radio-label">
+                            <input type="radio" name="headless" value="false" checked>
+                            🖥 Видимый
+                        </label>
+                        <label class="radio-label">
+                            <input type="radio" name="headless" value="true">
+                            👁 Фоновый
+                        </label>
+                    </div>
+                </div>
+                <button type="button" id="save-settings" class="btn btn-primary">💾 Сохранить настройки</button>
+            </form>
+        </div>
+
+        <!-- Comments Tab -->
+        <div id="comments" class="tab-content">
+            <form id="comments-form">
+                <div id="comments-list"></div>
+                <button type="button" id="save-comments" class="btn btn-primary">💾 Сохранить комментарии</button>
+            </form>
+        </div>
+
+        <!-- Status Tab -->
+        <div id="status" class="tab-content">
+            <div class="status-card">
+                <h3>🔋 Статус бота</h3>
+                <div id="bot-status">Загрузка...</div>
+            </div>
+            <div class="status-card">
+                <h3>📈 Статистика</h3>
+                <div id="bot-stats">Загрузка...</div>
+            </div>
+            <div class="actions">
+                <button id="run-bot" class="btn btn-success">▶️ Запустить</button>
+                <button id="stop-bot" class="btn btn-danger">🛑 Остановить</button>
+                <button id="refresh-status" class="btn btn-secondary">🔄 Обновить</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
