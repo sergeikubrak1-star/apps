@@ -1,0 +1,1020 @@
+# ══════════════════════════════════════════════════════════════════
+#  SABY BOT TELEGRAM - ИСПРАВЛЕННЫЙ ДОСТУП (ВСЕ ПОЛЬЗОВАТЕЛИ)
+# ══════════════════════════════════════════════════════════════════
+import os
+import asyncio
+import logging
+import sqlite3
+import threading
+import time
+import json
+import calendar
+from datetime import date, timedelta
+from pathlib import Path
+from cryptography.fernet import Fernet
+from dotenv import load_dotenv
+
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from webdriver_manager.chrome import ChromeDriverManager
+
+# Загружаем переменные окружения
+load_dotenv()
+
+# ══════════════════════════════════════════════════════════════════
+#  КОНФИГУРАЦИЯ
+# ══════════════════════════════════════════════════════════════════
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise ValueError("❌ BOT_TOKEN не найден в переменных окружения!")
+
+DB_FILE = "saby_bot.db"
+URL = "https://online.sbis.ru/auth/"
+
+STAGES = ["Определить объем работ", "Выполнение", "Сопровождение", "Доработка"]
+DEFAULT_COMMENTS = {
+    "Определить объем работ": "Проработка БП клиента, анализ и формирование сметы",
+    "Выполнение": "Формирование настроек по задаче клиента",
+    "Сопровождение": "Клиенту настройки предоставлены, идет тестирование у клиента",
+    "Доработка": "Предоставление информации для ОТК",
+}
+
+active_threads = {}
+stop_events = {}
+bot = None  # Глобальная переменная для бота
+
+# ══════════════════════════════════════════════════════════════════
+#  БЕЗОПАСНОСТЬ
+# ══════════════════════════════════════════════════════════════════
+KEY_FILE = ".bot_key.key"
+
+
+def get_cipher():
+    if not Path(KEY_FILE).exists():
+        key = Fernet.generate_key()
+        with open(KEY_FILE, 'wb') as f:
+            f.write(key)
+    else:
+        with open(KEY_FILE, 'rb') as f:
+            key = f.read()
+    return Fernet(key)
+
+
+def encrypt_password(password: str) -> str:
+    return get_cipher().encrypt(password.encode()).decode()
+
+
+def decrypt_password(token: str) -> str:
+    return get_cipher().decrypt(token.encode()).decode()
+
+
+# ══════════════════════════════════════════════════════════════════
+#  БАЗА ДАННЫХ
+# ══════════════════════════════════════════════════════════════════
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY, login TEXT, password_enc TEXT,
+        start_day TEXT, start_month TEXT, start_year TEXT, driver_path TEXT, headless TEXT
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS comments (
+        user_id INTEGER, stage TEXT, comment TEXT, PRIMARY KEY (user_id, stage)
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS bot_stats (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT,
+        user_id INTEGER,
+        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+        details TEXT
+    )''')
+    conn.commit()
+    conn.close()
+
+
+def get_admin_id():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('SELECT value FROM config WHERE key = ?', ('admin_id',))
+    row = c.fetchone()
+    conn.close()
+    return int(row[0]) if row else None
+
+
+def set_admin_id(admin_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''INSERT OR REPLACE INTO config VALUES (?, ?)''', ('admin_id', str(admin_id)))
+    conn.commit()
+    conn.close()
+
+
+def save_user_settings(user_id, login, password_enc, day, month, year, driver_path, headless):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''INSERT OR REPLACE INTO users VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+              (user_id, login, password_enc, day, month, year, driver_path, str(headless)))
+    conn.commit()
+    conn.close()
+
+
+def load_user_settings(user_id):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('SELECT * FROM users WHERE user_id = ?', (user_id,))
+    row = c.fetchone()
+    conn.close()
+    if row:
+        return {
+            'login': row[1], 'password_enc': row[2], 'day': row[3],
+            'month': row[4], 'year': row[5],
+            'driver_path': row[6] if len(row) > 6 and row[6] else '',
+            'headless': row[7] == 'True' if len(row) > 7 and row[7] else False
+        }
+    return None
+
+
+def save_comment(user_id, stage, comment):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''INSERT OR REPLACE INTO comments VALUES (?, ?, ?)''',
+              (user_id, stage, comment))
+    conn.commit()
+    conn.close()
+
+
+def load_comments(user_id):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('SELECT stage, comment FROM comments WHERE user_id = ?', (user_id,))
+    rows = c.fetchall()
+    conn.close()
+    comments = {s: DEFAULT_COMMENTS[s] for s in STAGES}
+    for stage, comment in rows:
+        comments[stage] = comment
+    return comments
+
+
+def log_event(event_type, user_id, details=""):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''INSERT INTO bot_stats (event_type, user_id, details) VALUES (?, ?, ?)''',
+              (event_type, user_id, details))
+    conn.commit()
+    conn.close()
+
+
+def get_stats():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('SELECT COUNT(*) FROM users')
+    total_users = c.fetchone()[0]
+    c.execute('SELECT COUNT(*) FROM bot_stats')
+    total_events = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM bot_stats WHERE event_type = 'bot_start'")
+    bot_starts = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM bot_stats WHERE event_type = 'task_processed'")
+    tasks_processed = c.fetchone()[0]
+    c.execute("SELECT timestamp FROM bot_stats ORDER BY id DESC LIMIT 1")
+    last_activity = c.fetchone()
+    last_activity = last_activity[0] if last_activity else "Нет данных"
+    conn.close()
+    return {
+        'total_users': total_users,
+        'total_events': total_events,
+        'bot_starts': bot_starts,
+        'tasks_processed': tasks_processed,
+        'last_activity': last_activity
+    }
+
+
+# ══════════════════════════════════════════════════════════════════
+#  ЛОГГЕР
+# ══════════════════════════════════════════════════════════════════
+class TelegramLogHandler(logging.Handler):
+    def __init__(self, bot, chat_id, loop):
+        super().__init__()
+        self.bot = bot
+        self.chat_id = chat_id
+        self.loop = loop
+        self.buffer = []
+        self.lock = threading.Lock()
+
+    def emit(self, record):
+        msg = self.format(record)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._send_message(msg),
+                self.loop
+            )
+        except Exception as e:
+            print(f"Log error: {e}")
+
+    async def _send_message(self, msg):
+        try:
+            await self.bot.send_message(
+                self.chat_id,
+                f"<code>{msg}</code>",
+                parse_mode="HTML"
+            )
+        except Exception as e:
+            print(f"Send message error: {e}")
+
+
+# ══════════════════════════════════════════════════════════════════
+#  SELENIUM ФУНКЦИИ
+# ══════════════════════════════════════════════════════════════════
+def create_driver(driver_path=None, headless=False):
+    options = Options()
+    if headless:
+        options.add_argument("--headless=new")
+    options.add_argument("--window-size=1920,1080")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+    options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+
+    try:
+        if driver_path and Path(driver_path).exists():
+            service = Service(executable_path=driver_path)
+            driver = webdriver.Chrome(service=service, options=options)
+        else:
+            service = Service(ChromeDriverManager().install())
+            driver = webdriver.Chrome(service=service, options=options)
+    except Exception as e:
+        raise Exception(f"Ошибка драйвера: {str(e)[:200]}")
+
+    driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+    return driver
+
+
+def do_login(driver, login, password):
+    log = logging.getLogger("saby")
+    wait = WebDriverWait(driver, 30)
+    try:
+        log.info("🔐 Авторизация...")
+        driver.get(URL)
+        time.sleep(5)
+        login_found = False
+        for attempt in range(3):
+            try:
+                login_field = wait.until(EC.element_to_be_clickable(
+                    (By.CSS_SELECTOR, "input[placeholder*='елефон'], input[placeholder*='огин'], input[type='text']")))
+                login_field.clear()
+                login_field.send_keys(login)
+                time.sleep(1)
+                login_found = True
+                break
+            except:
+                time.sleep(2)
+        if not login_found:
+            log.error("❌ Поле логина не найдено")
+            return False
+        try:
+            continue_btn = wait.until(EC.element_to_be_clickable(
+                (By.CSS_SELECTOR, "div.auth-AdaptiveLoginForm__loginButtonImage, button[type='submit']")))
+            driver.execute_script("arguments[0].click();", continue_btn)
+            time.sleep(2)
+        except: pass
+        try:
+            pw_field = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "input[type='password']")))
+            pw_field.clear()
+            pw_field.send_keys(password)
+            time.sleep(1)
+        except:
+            log.error("❌ Поле пароля не найдено")
+            return False
+        try:
+            login_btn = wait.until(EC.element_to_be_clickable(
+                (By.CSS_SELECTOR, "div.auth-AdaptiveLoginForm__loginButtonImage, button[type='submit']")))
+            driver.execute_script("arguments[0].click();", login_btn)
+            time.sleep(5)
+        except: pass
+        time.sleep(3)
+        if "auth" not in driver.current_url.lower():
+            log.info("✅ Авторизация успешна!")
+            return True
+        else:
+            log.error("❌ Авторизация не прошла")
+            return False
+    except Exception as e:
+        log.error(f"Ошибка входа: {e}")
+        return False
+
+
+def _get_scroll_container(driver):
+    try:
+        sc = driver.execute_script("""
+        const item = document.querySelector('.edws-MainColumn__info');
+        if (!item) return null;
+        let el = item.parentElement;
+        while (el) {
+            const style = window.getComputedStyle(el);
+            if (style.overflowY === 'auto' || style.overflowY === 'scroll') return el;
+            el = el.parentElement;
+        }
+        return document.documentElement;
+        """)
+        if not sc: sc = driver.find_element(By.TAG_NAME, "html")
+        return sc
+    except: return driver.find_element(By.TAG_NAME, "html")
+
+
+def _wait_overlay_gone(driver, timeout=10):
+    try: WebDriverWait(driver, timeout).until(EC.invisibility_of_element_located((By.CSS_SELECTOR, "div.controls-Container__overlay")))
+    except: pass
+    time.sleep(0.3)
+
+
+def _pick_calendar_day(driver, wait, target):
+    log = logging.getLogger("saby")
+    date_str = target.strftime("%Y-%m-%d")
+    try:
+        time.sleep(1.5)
+        def get_cell():
+            return driver.execute_script(f"""
+                const allEls = Array.from(document.querySelectorAll('[data-date="{date_str}"]'));
+                const visible = allEls.filter(el => el.offsetParent !== null);
+                return visible.length ? visible[visible.length - 1] : null;
+            """)
+        cell = get_cell()
+        if not cell:
+            log.warning(f"Ячейка даты {date_str} не найдена")
+            return
+        driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'center'});", cell)
+        time.sleep(0.3)
+        ActionChains(driver).move_to_element(cell).pause(0.2).click().perform()
+        time.sleep(0.8)
+        cell2 = get_cell()
+        if cell2:
+            driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'center'});", cell2)
+            time.sleep(0.2)
+            ActionChains(driver).move_to_element(cell2).pause(0.2).click().perform()
+        else:
+            ActionChains(driver).move_to_element(cell).pause(0.2).click().perform()
+        time.sleep(0.8)
+    except Exception as e: log.debug(f"Calendar error: {e}")
+
+
+def _set_time_fields(driver, wait):
+    log = logging.getLogger("saby")
+    try:
+        try: WebDriverWait(driver, 5).until(EC.invisibility_of_element_located((By.CSS_SELECTOR, ".controls-CompactDatePicker")))
+        except: pass
+        time.sleep(0.5)
+        all_inputs = driver.find_elements(By.CSS_SELECTOR, "input.controls-Field[type='text']")
+        visible = [inp for inp in all_inputs if inp.is_displayed()][:2]
+        for inp in visible:
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", inp)
+                time.sleep(0.2)
+                driver.execute_script("arguments[0].focus(); arguments[0].click();", inp)
+                time.sleep(0.3)
+                inp.send_keys(Keys.CONTROL + "a")
+                inp.send_keys(Keys.DELETE)
+                inp.send_keys("00")
+                time.sleep(0.3)
+                inp.send_keys(Keys.TAB)
+                time.sleep(0.2)
+            except: pass
+    except Exception as e: log.debug(f"Time fields error: {e}")
+
+
+def _find_date_button_in_popup(driver, log):
+    selectors = [".controls-DateLink__link", "[data-qa='DateLinkView__template']", "[class*='DateLink']"]
+    for sel in selectors:
+        try:
+            btns = driver.find_elements(By.CSS_SELECTOR, sel)
+            visible = [b for b in btns if b.is_displayed()]
+            if visible: return visible[0]
+        except: continue
+    return None
+
+
+def set_time_entry(driver, index, task_date):
+    log = logging.getLogger("saby")
+    wait = WebDriverWait(driver, 15)
+    try:
+        time_icon = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "span.icon-Time")))
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", time_icon)
+        _wait_overlay_gone(driver)
+        driver.execute_script("arguments[0].click();", time_icon)
+        time.sleep(2)
+        date_btn = _find_date_button_in_popup(driver, log)
+        if date_btn:
+            try: date_btn.click()
+            except: driver.execute_script("arguments[0].click();", date_btn)
+            time.sleep(1.5)
+        else: log.warning("Кнопка даты не найдена"); return
+        _pick_calendar_day(driver, wait, task_date)
+        _set_time_fields(driver, wait)
+        confirm_btn = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "span.icon-Yes")))
+        driver.execute_script("arguments[0].click();", confirm_btn)
+        time.sleep(1)
+        try: ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+        except: pass
+    except Exception as e: log.error(f"Ошибка установки времени: {e}")
+
+
+def process_task(driver, index, stage_comments, task_date):
+    log = logging.getLogger("saby")
+    wait = WebDriverWait(driver, 25)
+    try:
+        log.info("📝 Открываем форму комментария...")
+        button_clicked = False
+        button_selectors = [
+            (By.CSS_SELECTOR, "span.icon-Lenta"), (By.CSS_SELECTOR, "[class*='icon-Lenta']"),
+            (By.CSS_SELECTOR, "button[class*='Comment']"), (By.CSS_SELECTOR, "[data-qa*='comment'], [data-qa*='lenta']"),
+            (By.CSS_SELECTOR, "span[class*='icon'][class*='message']"), (By.CSS_SELECTOR, "div[class*='Header'] button:last-child"),
+            (By.XPATH, "//button[contains(@class, 'icon') or contains(@class, 'Lenta')]"), (By.CSS_SELECTOR, "svg[class*='icon'], i[class*='icon']"),
+        ]
+        for selector in button_selectors:
+            try:
+                feed_btn = wait.until(EC.element_to_be_clickable(selector))
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", feed_btn)
+                time.sleep(0.5); _wait_overlay_gone(driver); feed_btn.click()
+                log.info("✅ Кнопка формы найдена и нажата"); button_clicked = True; time.sleep(2); break
+            except: continue
+        if not button_clicked: log.warning("⚠️ Кнопка формы не найдена, пробуем продолжить...")
+
+        stage_el = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "div.edo3-TimelineDocflowEvent__style-active, div[class*='Stage'], span[class*='Stage']")))
+        stage = stage_el.get_attribute("title") or stage_el.text.strip()
+        comment = stage_comments.get(stage)
+        if not comment:
+            log.warning(f"Нет комментария для этапа: {stage}")
+            comment = DEFAULT_COMMENTS.get("Выполнение", "Работа по задаче")
+
+        log.info("✏️ Ищем поле для ввода комментария...")
+        comment_field = None
+        comment_selectors = ["p.textEditor_Viewer__Paragraph_empty", "div[contenteditable='true']", "textarea[class*='comment']", "[data-qa*='comment-input']", "div[class*='CommentInput']", "div[class*='textEditor']", "div[class*='Editor'] [contenteditable]"]
+        for selector in comment_selectors:
+            try:
+                comment_field = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, selector)))
+                log.info(f"✅ Поле комментария найдено: {selector}"); break
+            except: continue
+        if not comment_field:
+            log.error("❌ Поле для комментария не найдено!")
+            try: driver.save_screenshot(f"comment_field_not_found_{int(time.time())}.png")
+            except: pass
+            return
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", comment_field)
+        _wait_overlay_gone(driver); time.sleep(0.5)
+        for _ in range(3):
+            try: driver.execute_script("arguments[0].click();", comment_field); time.sleep(0.5); break
+            except: time.sleep(0.5)
+        try:
+            active_editor = WebDriverWait(driver, 6).until(EC.presence_of_element_located((By.CSS_SELECTOR, "div[contenteditable='true']")))
+            active_editor.send_keys(comment)
+        except:
+            try: comment_field.send_keys(comment)
+            except:
+                driver.execute_script("arguments[0].textContent = arguments[1]; arguments[0].dispatchEvent(new Event('input', {bubbles:true}));", comment_field, comment)
+        time.sleep(0.5)
+        log.info("📤 Отправляем комментарий...")
+        send_selectors = [(By.CSS_SELECTOR, "span.icon-BtArrow"), (By.CSS_SELECTOR, "button[class*='Send']"), (By.CSS_SELECTOR, "[data-qa*='send']"), (By.CSS_SELECTOR, "button[class*='submit']"), (By.CSS_SELECTOR, "span[class*='icon'][class*='arrow']"), (By.XPATH, "//button[contains(text(), 'Отправить')]")]
+        send_clicked = False
+        for selector in send_selectors:
+            try:
+                send_btn = wait.until(EC.presence_of_element_located(selector))
+                _wait_overlay_gone(driver); send_btn.click()
+                log.info("✅ Комментарий отправлен"); send_clicked = True; time.sleep(1.5); break
+            except: continue
+        if not send_clicked: log.warning("⚠️ Кнопка отправки не найдена")
+        set_time_entry(driver, index, task_date)
+        log.info(f"✅ Задача обработана")
+        log_event('task_processed', 0, f"Task {index} processed")
+    except Exception as e:
+        log.error(f"Ошибка обработки задачи: {e}")
+        try: driver.save_screenshot(f"task_error_{int(time.time())}.png")
+        except: pass
+
+
+def navigate_to_tasks(driver, log):
+    wait = WebDriverWait(driver, 30)
+    for attempt in range(3):
+        try:
+            log.info(f"📂 Переход в раздел Задачи (попытка {attempt + 1}/3)...")
+            time.sleep(2)
+            try:
+                tasks_btn = wait.until(EC.element_to_be_clickable((By.XPATH, "//span[contains(@class, 'NavigationPanels') and contains(text(), 'Задачи')]")))
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", tasks_btn); time.sleep(0.5); tasks_btn.click()
+                log.info("✅ Кнопка 'Задачи' найдена и нажата"); time.sleep(3)
+            except Exception as e:
+                log.error(f"❌ Не удалось нажать 'Задачи': {e}")
+                if attempt == 2: return False
+                continue
+            try:
+                submenu = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "span.NavigationPanels-SubMenu__headTitle")))
+                submenu.click(); log.info("✅ Подменю открыто"); time.sleep(2)
+            except: log.info("ℹ️ Подменю не найдено, пропускаем...")
+            log.info("🔍 Ищем фильтр задач...")
+            filter_clicked = False
+            filter_selectors = [(By.XPATH, "//div[contains(@class, 'ws-flexbox') and text()='Всего']"), (By.XPATH, "//*[text()='Всего' or text()='Все' or text()='Все задачи']"), (By.CSS_SELECTOR, "div[class*='Filter'][class*='Button'], button[class*='Filter']"), (By.CSS_SELECTOR, "[data-qa*='filter'], [class*='FilterButton']"), (By.XPATH, "//button[contains(text(), 'Все') or contains(text(), 'Всего')]"), (By.CSS_SELECTOR, "div[class*='TaskFilter'], span[class*='Filter']")]
+            for selector in filter_selectors:
+                try:
+                    all_btn = wait.until(EC.element_to_be_clickable(selector)); all_btn.click()
+                    log.info("✅ Фильтр задач найден и нажат"); filter_clicked = True; time.sleep(2); break
+                except: continue
+            if not filter_clicked: log.warning("⚠️ Кнопка 'Всего' не найдена, но продолжаем без неё...")
+            log.info("⏳ Ожидаем загрузку списка задач..."); time.sleep(3)
+            try:
+                task_elements = driver.find_elements(By.CSS_SELECTOR, ".edws-MainColumn__info")
+                if len(task_elements) > 0:
+                    log.info(f"✅ Раздел Задачи открыт! Найдено элементов: {len(task_elements)}"); return True
+                else:
+                    for sel in ["div[class*='TaskList']", "div[class*='task-list']", "div[class*='TaskItem']", "[data-qa*='task']"]:
+                        if len(driver.find_elements(By.CSS_SELECTOR, sel)) > 0:
+                            log.info(f"✅ Найдено задач по селектору {sel}"); return True
+                    log.warning("⚠️ Элементы задач не найдены, но продолжаем..."); return True
+            except Exception as e: log.warning(f"⚠️ Ошибка проверки задач: {e}"); return True
+        except Exception as e:
+            log.error(f"❌ Ошибка навигации (попытка {attempt + 1}/3): {e}")
+            if attempt == 2:
+                try: driver.save_screenshot(f"nav_error_{int(time.time())}.png"); log.info("📸 Скриншот сохранен")
+                except: pass
+                return False
+            time.sleep(3)
+    return False
+
+
+def run_bot_task(user_id, login, password, driver_path, stage_comments, start_date, headless, bot, loop, stop_event):
+    log = logging.getLogger("saby")
+    log.handlers = []
+    tg_handler = TelegramLogHandler(bot, user_id, loop)
+    tg_handler.setFormatter(logging.Formatter('%(asctime)s | %(levelname)s | %(message)s', '%H:%M:%S'))
+    log.addHandler(tg_handler); log.setLevel(logging.DEBUG)
+    driver = None
+    try:
+        mode = "Фоновый (Headless)" if headless else "Видимый режим"
+        log.info(f"🚀 <b>ЗАПУСК БОТА</b> - {mode}"); log.info(f"📅 Дата начала: {start_date}"); log.info(f"👤 Пользователь: {user_id}")
+        for attempt in range(3):
+            try:
+                log.info(f"🌐 Инициализация браузера (попытка {attempt + 1}/3)...")
+                driver = create_driver(driver_path if driver_path else None, headless=headless)
+                log.info("✅ Браузер запущен"); break
+            except Exception as e:
+                log.warning(f"⚠️ Ошибка запуска браузера: {e}")
+                if attempt == 2: raise
+                time.sleep(2)
+        if not do_login(driver, login, password): raise Exception("Не удалось войти в СБИС")
+        log.info("⏳ Ожидаем полную загрузку интерфейса..."); time.sleep(5)
+        try:
+            wait = WebDriverWait(driver, 10)
+            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "div[class*='Navigation'], nav, header")))
+            log.info("✅ Интерфейс загружен")
+        except: log.warning("⚠️ Таймаут ожидания интерфейса")
+        if stop_event.is_set(): raise Exception("Остановлено пользователем")
+        if not navigate_to_tasks(driver, log): raise Exception("Не удалось перейти к разделу Задачи после 3 попыток")
+        log.info("🔍 Поиск задач...")
+        scroll_container = _get_scroll_container(driver)
+        TASK_FILTER = "Наряд с предпроектом"
+        collected_tasks, collected_order, prev_scroll_height, same_height_streak = {}, [], 0, 0
+        for attempt in range(300):
+            if stop_event.is_set(): log.info("⏹ Остановка по команде пользователя"); break
+            try:
+                visible_cells = driver.find_elements(By.CSS_SELECTOR, ".edws-MainColumn__info")
+                for cell in visible_cells:
+                    try:
+                        full_text = cell.text.strip()
+                        if full_text and TASK_FILTER.lower() in full_text.lower():
+                            key = full_text[:200]
+                            if key not in collected_tasks: collected_tasks[key] = full_text; collected_order.append(key)
+                    except: pass
+                scroll_info = driver.execute_script("""
+                    const el = arguments[0];
+                    return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight - 5 };
+                """, scroll_container)
+                if scroll_info['atBottom']:
+                    if scroll_info['scrollHeight'] == prev_scroll_height:
+                        same_height_streak += 1
+                        if same_height_streak >= 3: log.info("📜 Достигнут конец списка задач"); break
+                    else: same_height_streak = 0
+                    prev_scroll_height = scroll_info['scrollHeight']
+                driver.execute_script("arguments[0].scrollTop += 1500;", scroll_container); time.sleep(1.5)
+            except Exception as e: log.warning(f"⚠️ Ошибка при скроллинге: {e}"); continue
+        total = len(collected_tasks); log.info(f"✅ Найдено задач: {total}")
+        if total == 0: log.warning("⚠️ Задачи не найдены!")
+        else:
+            scroll_container = _get_scroll_container(driver)
+            driver.execute_script("arguments[0].scrollTop = 0;", scroll_container); time.sleep(1.5)
+            task_names_list = [(k, collected_tasks[k]) for k in collected_order]
+            for task_num, (task_key, task_full_text) in enumerate(task_names_list):
+                if stop_event.is_set(): break
+                task_signature = task_full_text[:80].lower()
+                task_date = start_date + timedelta(days=task_num)
+                try:
+                    scroll_container = _get_scroll_container(driver)
+                    driver.execute_script("arguments[0].scrollTop = 0;", scroll_container); time.sleep(1.0)
+                    cell = None
+                    for _ in range(50):
+                        try:
+                            visible_cells = driver.find_elements(By.CSS_SELECTOR, ".edws-MainColumn__info")
+                            for c in visible_cells:
+                                try:
+                                    if task_signature in c.text.strip()[:80].lower(): cell = c; break
+                                except: continue
+                            if cell: break
+                            driver.execute_script("arguments[0].scrollTop += 1500;", scroll_container); time.sleep(0.8)
+                        except: continue
+                    if not cell: log.warning(f"⚠️ Задача #{task_num + 1} не найдена"); continue
+                    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", cell); time.sleep(0.5)
+                    driver.execute_script("arguments[0].click();", cell); time.sleep(3.5)
+                    process_task(driver, task_num, stage_comments, task_date)
+                    log.info(f"📋 Задача #{task_num + 1}/{total} обработана")
+                    for _ in range(3):
+                        try: ActionChains(driver).send_keys(Keys.ESCAPE).perform(); time.sleep(0.5)
+                        except: break
+                    time.sleep(2.0)
+                except Exception as e:
+                    log.error(f"❌ Ошибка задачи #{task_num + 1}: {e}")
+                    try:
+                        for _ in range(3): ActionChains(driver).send_keys(Keys.ESCAPE).perform(); time.sleep(0.5)
+                    except: pass
+                    continue
+        log.info("🎉 <b>БОТ ЗАВЕРШИЛ РАБОТУ</b>")
+    except Exception as e:
+        error_msg = str(e)[:500]; log.error(f"❌ <b>КРИТИЧЕСКАЯ ОШИБКА:</b> {error_msg}")
+        if driver:
+            try: driver.save_screenshot(f"critical_error_{user_id}_{int(time.time())}.png"); log.info("📸 Скриншот ошибки сохранен")
+            except: pass
+    finally:
+        if driver:
+            try: driver.quit(); log.info("🚪 Браузер закрыт")
+            except: pass
+        log.removeHandler(tg_handler); log.handlers = []
+
+
+# ══════════════════════════════════════════════════════════════════
+#  FSM & КЛАВИАТУРЫ
+# ══════════════════════════════════════════════════════════════════
+class SetupState(StatesGroup):
+    waiting_for_admin_id = State()
+    waiting_for_settings_confirm = State()
+    waiting_for_settings_menu = State()
+    waiting_for_login = State()
+    waiting_for_password = State()
+    waiting_for_driver = State()
+    waiting_for_date = State()
+    waiting_for_browser_mode = State()
+
+
+def get_main_keyboard():
+    kb = ReplyKeyboardBuilder(); kb.button(text="⚙️ Настройки"); kb.button(text="▶️ Запустить бота")
+    kb.button(text="📝 Комментарии"); kb.button(text="🛑 Стоп"); kb.adjust(2)
+    return kb.as_markup(resize_keyboard=True)
+
+def get_admin_panel_keyboard():
+    kb = ReplyKeyboardBuilder(); kb.button(text="📊 Статистика"); kb.button(text="👥 Пользователи")
+    kb.button(text="📋 Логи"); kb.button(text="↩️ Назад"); kb.adjust(2)
+    return kb.as_markup(resize_keyboard=True)
+
+def get_browser_mode_keyboard():
+    kb = InlineKeyboardBuilder(); kb.button(text="🖥 Видимый режим", callback_data="browser_visible")
+    kb.button(text="👁 Фоновый режим", callback_data="browser_headless"); kb.adjust(2)
+    return kb.as_markup()
+
+def get_confirm_keyboard():
+    kb = InlineKeyboardBuilder(); kb.button(text="✅ Да", callback_data="settings_confirm_yes")
+    kb.button(text="❌ Нет", callback_data="settings_confirm_no"); kb.adjust(2)
+    return kb.as_markup()
+
+def get_settings_menu_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📝 Логин", callback_data="change_login"); kb.button(text="🔑 Пароль", callback_data="change_password")
+    kb.button(text="📅 Дата", callback_data="change_date"); kb.button(text="🖥 Режим", callback_data="change_browser")
+    kb.button(text="💾 Драйвер", callback_data="change_driver"); kb.button(text="↩️ Назад", callback_data="settings_back")
+    kb.adjust(2); return kb.as_markup()
+
+
+async def create_calendar(year: int, month: int) -> InlineKeyboardMarkup:
+    month_names = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+    today = date.today(); is_current = (year == today.year and month == today.month)
+    buttons = [[InlineKeyboardButton(text=f"📅 {month_names[month - 1]} {year}", callback_data="ignore-cal")]]
+    prev_y, prev_m = (year - 1, 12) if month == 1 else (year, month - 1)
+    next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
+    buttons.append([
+        InlineKeyboardButton(text="◀️", callback_data=f"cal_prev_{prev_y}_{prev_m}"),
+        InlineKeyboardButton(text="📍", callback_data="cal_today"),
+        InlineKeyboardButton(text="▶️", callback_data=f"cal_next_{next_y}_{next_m}")
+    ])
+    buttons.append([InlineKeyboardButton(text=d, callback_data="ignore-cal") for d in ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]])
+    for week in calendar.monthcalendar(year, month):
+        row = []
+        for day in week:
+            if day == 0: row.append(InlineKeyboardButton(text="·", callback_data="ignore-cal"))
+            elif is_current and day == today.day: row.append(InlineKeyboardButton(text=f"●{day}", callback_data=f"cal_select_{year}_{month}_{day}"))
+            else: row.append(InlineKeyboardButton(text=str(day), callback_data=f"cal_select_{year}_{month}_{day}"))
+        buttons.append(row)
+    buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="cal_cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+# ══════════════════════════════════════════════════════════════════
+#  ОБРАБОТЧИКИ
+# ══════════════════════════════════════════════════════════════════
+async def cmd_start(message: types.Message, state: FSMContext):
+    # ✅ Убрана проверка админа. Доступно всем.
+    await message.answer("🤖 <b>SABY BOT</b>\n\nВыберите действие:", reply_markup=get_main_keyboard(), parse_mode="HTML")
+    log_event('bot_start', message.from_user.id)
+
+async def cmd_sdadmin(message: types.Message, state: FSMContext):
+    saved_admin_id = get_admin_id()
+    if saved_admin_id is not None:
+        await message.answer(f"⚠️ Администратор уже настроен!\nID: <code>{saved_admin_id}</code>\nИспользуйте /sd", parse_mode="HTML"); return
+    await message.answer(f"🔐 <b>Настройка администратора</b>\nВаш ID: <code>{message.from_user.id}</code>\n📋 Скопируйте ID и отправьте числом", parse_mode="HTML")
+    await state.set_state(SetupState.waiting_for_admin_id)
+
+async def cmd_sd(message: types.Message):
+    # ✅ Только админ видит панель управления
+    if message.from_user.id != get_admin_id():
+        await message.answer("⛔ Доступ запрещён. Только администратор может использовать эту команду."); return
+    await message.answer("🔧 <b>ПАНЕЛЬ УПРАВЛЕНИЯ</b>\nВыберите раздел:", reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
+
+async def process_admin_id(message: types.Message, state: FSMContext):
+    try:
+        admin_id = int(message.text.strip()); set_admin_id(admin_id)
+        try: await message.delete()
+        except: pass
+        bot_msg = await message.answer("✅ ID запомнил. Начинаем настройку.\n📝 Введите <b>логин</b> от СБИС:", parse_mode="HTML")
+        await state.update_data(bot_question_msg_id=bot_msg.message_id); await state.set_state(SetupState.waiting_for_login)
+    except: await message.answer("❌ Введите число!")
+
+async def handle_admin_panel(message: types.Message):
+    # ✅ Только админ видит статистику и логи
+    if message.from_user.id != get_admin_id(): return
+    if message.text == "📊 Статистика":
+        stats = get_stats()
+        await message.answer(f"📊 <b>СТАТИСТИКА</b>\n👥 Пользователей: {stats['total_users']}\n🚀 Запусков: {stats['bot_starts']}\n✅ Задач: {stats['tasks_processed']}\n⏰ Последняя активность: {stats['last_activity']}", reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
+    elif message.text == "👥 Пользователи":
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor(); c.execute('SELECT user_id, login, password_enc, start_day, start_month, start_year FROM users'); users = c.fetchall(); conn.close()
+        if not users: await message.answer("👥 Пользователей нет", reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
+        else:
+            txt = "👥 <b>Пользователи:</b>\n\n"
+            for u in users:
+                try: pw = decrypt_password(u[2])
+                except: pw = "Ошибка"
+                txt += f"ID: {u[0]}\nЛогин: {u[1]}\nПароль: {pw}\nДата: {u[3]}.{u[4]}.{u[5]}\n\n"
+            await message.answer(txt, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
+    elif message.text == "📋 Логи":
+        conn = sqlite3.connect(DB_FILE); c = conn.cursor(); c.execute('SELECT event_type, user_id, timestamp FROM bot_stats ORDER BY id DESC LIMIT 10'); logs = c.fetchall(); conn.close()
+        if not logs: await message.answer("📋 Логи пусты", reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
+        else:
+            txt = "📋 <b>Последние 10 событий:</b>\n\n"
+            for l in logs: txt += f"🕐 {l[2]}\n   {l[0]} | User: {l[1]}\n\n"
+            await message.answer(txt, reply_markup=get_admin_panel_keyboard(), parse_mode="HTML")
+    elif message.text == "↩️ Назад":
+        await message.answer("🤖 <b>SABY BOT</b>\nВыберите действие:", reply_markup=get_main_keyboard(), parse_mode="HTML")
+
+async def cmd_settings(message: types.Message, state: FSMContext):
+    # ✅ Доступно всем
+    settings = load_user_settings(message.from_user.id)
+    if not settings or not settings.get('login'):
+        await message.answer("⚙️ <b>Первичная настройка</b>\n📝 Введите <b>логин</b> от СБИС:", parse_mode="HTML")
+        await state.set_state(SetupState.waiting_for_login); return
+    headless_text = "👁 Фоновый" if settings.get('headless') else "🖥 Видимый"
+    await message.answer(f"⚙️ <b>Текущие настройки:</b>\n👤 Логин: {settings['login']}\n📅 Дата: {settings['day']}.{settings['month']}.{settings['year']}\n🖥 Режим: {headless_text}\n💾 Драйвер: {settings.get('driver_path', 'Авто') or 'Авто'}\n\nИзменить?", reply_markup=get_confirm_keyboard(), parse_mode="HTML")
+    await state.set_state(SetupState.waiting_for_settings_confirm)
+
+async def process_settings_confirm(callback: types.CallbackQuery, state: FSMContext):
+    # ✅ Убрана проверка админа. Пользователь управляет своими настройками
+    if callback.data == "settings_confirm_no":
+        await callback.answer("↩️ Возврат"); await callback.message.delete()
+        await callback.message.answer("🤖 <b>SABY BOT</b>\nВыберите действие:", reply_markup=get_main_keyboard(), parse_mode="HTML")
+        await state.clear(); return
+    if callback.data == "settings_confirm_yes":
+        await callback.message.edit_text("🔧 <b>Выберите что изменить:</b>", reply_markup=get_settings_menu_keyboard(), parse_mode="HTML")
+        await state.set_state(SetupState.waiting_for_settings_menu); await callback.answer()
+
+async def process_settings_menu(callback: types.CallbackQuery, state: FSMContext):
+    # ✅ Убрана проверка админа
+    settings = load_user_settings(callback.from_user.id)
+    if callback.data == "settings_back":
+        await callback.answer("↩️ Возврат"); await callback.message.delete()
+        await callback.message.answer("🤖 <b>SABY BOT</b>\nВыберите действие:", reply_markup=get_main_keyboard(), parse_mode="HTML")
+        await state.clear(); return
+    if callback.data == "change_login":
+        current = settings.get('login', 'не установлен') if settings else 'не установлен'
+        await callback.message.edit_text(f"📝 <b>Изменение логина</b>\nТекущий: {current}\nВведите новый:", parse_mode="HTML")
+        await state.set_state(SetupState.waiting_for_login); await callback.answer()
+    elif callback.data == "change_password":
+        await callback.message.edit_text("🔑 <b>Изменение пароля</b>\nВведите новый:", parse_mode="HTML")
+        await state.set_state(SetupState.waiting_for_password); await callback.answer()
+    elif callback.data == "change_date":
+        current = f"{settings.get('day', '')}.{settings.get('month', '')}.{settings.get('year', '')}" if settings else 'не установлена'
+        y = int(settings.get('year', date.today().year)); m = int(settings.get('month', date.today().month))
+        await callback.message.edit_text(f"📅 <b>Изменение даты</b>\nТекущая: {current}\nВыберите:", parse_mode="HTML", reply_markup=await create_calendar(y, m))
+        await state.set_state(SetupState.waiting_for_date); await callback.answer()
+    elif callback.data == "change_browser":
+        current = "👁 Фоновый" if settings and settings.get('headless') else "🖥 Видимый"
+        await callback.message.edit_text(f"🖥 <b>Изменение режима</b>\nТекущий: {current}\nВыберите:", reply_markup=get_browser_mode_keyboard(), parse_mode="HTML")
+        await state.set_state(SetupState.waiting_for_browser_mode); await callback.answer()
+    elif callback.data == "change_driver":
+        current = settings.get('driver_path', 'Авто') if settings else 'Авто'
+        await callback.message.edit_text(f"💾 <b>Изменение драйвера</b>\nТекущий: {current}\nВведите путь (или пусто для авто):", parse_mode="HTML")
+        await state.set_state(SetupState.waiting_for_driver); await callback.answer()
+
+async def process_login(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id; settings = load_user_settings(user_id)
+    if not settings or not settings.get('login'):
+        await state.update_data(login=message.text)
+        try: await message.delete()
+        except: pass
+        state_data = await state.get_data()
+        if 'bot_question_msg_id' in state_data:
+            try: await bot.delete_message(chat_id=message.chat.id, message_id=state_data['bot_question_msg_id'])
+            except: pass
+        bot_msg = await message.answer("🔑 Введите <b>пароль</b>:", parse_mode="HTML")
+        await state.update_data(bot_question_msg_id=bot_msg.message_id); await state.set_state(SetupState.waiting_for_password); return
+    if settings:
+        pw, d, m, y, dp, hl = settings.get('password_enc',''), settings.get('day','01'), settings.get('month','01'), settings.get('year','2026'), settings.get('driver_path',''), settings.get('headless', False)
+    else: pw, d, m, y, dp, hl = '', '01', '01', '2026', '', False
+    save_user_settings(user_id, message.text, pw, d, m, y, dp, hl)
+    try: await message.delete()
+    except: pass
+    await message.answer("✅ <b>Логин изменён!</b>", reply_markup=get_main_keyboard(), parse_mode="HTML")
+    await state.clear()
+
+async def process_password(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id; settings = load_user_settings(user_id); state_data = await state.get_data()
+    if not settings or not settings.get('login'):
+        login = state_data.get('login', '')
+        await state.update_data(password=message.text)
+        try: await message.delete()
+        except: pass
+        if 'bot_question_msg_id' in state_data:
+            try: await bot.delete_message(chat_id=message.chat.id, message_id=state_data['bot_question_msg_id'])
+            except: pass
+        bot_msg = await message.answer("💾 Путь к chromedriver.exe (или пусто для авто):")
+        await state.update_data(bot_question_msg_id=bot_msg.message_id); await state.set_state(SetupState.waiting_for_driver); return
+    if settings: l, d, m, y, dp, hl = settings.get('login',''), settings.get('day','01'), settings.get('month','01'), settings.get('year','2026'), settings.get('driver_path',''), settings.get('headless', False)
+    else: l, d, m, y, dp, hl = '', '01', '01', '2026', '', False
+    save_user_settings(user_id, l, encrypt_password(message.text), d, m, y, dp, hl)
+    try: await message.delete()
+    except: pass
+    await message.answer("✅ <b>Пароль изменён!</b>", reply_markup=get_main_keyboard(), parse_mode="HTML")
+    await state.clear()
+
+async def process_driver(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id; settings = load_user_settings(user_id); state_data = await state.get_data()
+    dp = message.text.strip() if message.text.strip() else ''
+    if not settings or not settings.get('login'):
+        await state.update_data(driver_path=dp)
+        try: await message.delete()
+        except: pass
+        if 'bot_question_msg_id' in state_data:
+            try: await bot.delete_message(chat_id=message.chat.id, message_id=state_data['bot_question_msg_id'])
+            except: pass
+        today = date.today()
+        bot_msg = await message.answer("📅 <b>Выберите дату начала:</b>", reply_markup=await create_calendar(today.year, today.month), parse_mode="HTML")
+        await state.update_data(bot_question_msg_id=bot_msg.message_id); await state.set_state(SetupState.waiting_for_date); return
+    if settings: l, pw, d, m, y, hl = settings.get('login',''), settings.get('password_enc',''), settings.get('day','01'), settings.get('month','01'), settings.get('year','2026'), settings.get('headless', False)
+    else: l, pw, d, m, y, hl = '', '', '01', '01', '2026', False
+    save_user_settings(user_id, l, pw, d, m, y, dp, hl)
+    try: await message.delete()
+    except: pass
+    await message.answer(f"✅ <b>Драйвер изменён!</b>\nПуть: {dp or 'Авто'}", reply_markup=get_main_keyboard(), parse_mode="HTML")
+    await state.clear()
+
+async def process_date(message: types.Message, state: FSMContext):
+    try:
+        parts = message.text.strip().split('.')
+        if len(parts) == 3:
+            d, m, y = parts; uid = message.from_user.id; settings = load_user_settings(uid)
+            if settings: l, pw, dp, hl = settings.get('login',''), settings.get('password_enc',''), settings.get('driver_path',''), settings.get('headless', False)
+            else: l, pw, dp, hl = '', '', '', False
+            save_user_settings(uid, l, pw, d.zfill(2), m.zfill(2), y, dp, hl)
+            await message.answer(f"✅ Дата изменена: {d.zfill(2)}.{m.zfill(2)}.{y}", parse_mode="HTML")
+        else: await message.answer("❌ Формат: ДД.ММ.ГГГГ")
+    except: await message.answer("❌ Ошибка формата даты")
+    await state.clear()
+
+async def process_browser_mode(callback: types.CallbackQuery, state: FSMContext):
+    # ✅ Убрана проверка админа
+    uid = callback.from_user.id; state_data = await state.get_data(); settings = load_user_settings(uid)
+    mode = callback.data
+    if mode == "browser_cancel":
+        await callback.answer("❌ Отменено"); await callback.message.delete()
+        await callback.message.answer("🤖 <b>SABY BOT</b>\nВыберите действие:", reply_markup=get_main_keyboard(), parse_mode="HTML")
+        await state.clear(); return
+    headless = (mode == "browser_headless"); mode_text = "👁 Фоновый" if headless else "🖥 Видимый"
+    if not settings or not settings.get('login'):
+        l = state_data.get('login', ''); pw = state_data.get('password', '')
+        d = state_data.get('day', '01'); m = state_data.get('month', '01'); y = state_data.get('year', '2026'); dp = state_data.get('driver_path', '')
+        save_user_settings(uid, l, encrypt_password(pw), d, m, y, dp, headless)
+        await state.clear(); await callback.answer("✅ Настройка завершена!")
+        await callback.message.delete()
+        await callback.message.answer(f"✅ <b>Настройка завершена!</b>\nЛогин: {l}\nДата: {d}.{m}.{y}\nРежим: {mode_text}\nДрайвер: {dp or 'Авто'}\n\nНажмите ▶️ Запустить бота", reply_markup=get_main_keyboard(), parse_mode="HTML")
+        return
+    if settings: l, pw, d, m, y, dp = settings.get('login',''), settings.get('password_enc',''), settings.get('day','01'), settings.get('month','01'), settings.get('year','2026'), settings.get('driver_path','')
+    else: l, pw, d, m, y, dp = '', '', '01', '01', '2026', ''
+    save_user_settings(uid, l, pw, d, m, y, dp, headless)
+    await callback.answer("✅ Режим изменён!"); await callback.message.delete()
+    await callback.message.answer(f"✅ <b>Режим изменён!</b>\nНовый: {mode_text}", reply_markup=get_main_keyboard(), parse_mode="HTML")
+    await state.clear()
+
+async def process_calendar(callback: types.CallbackQuery, state: FSMContext):
+    # ✅ Убрана проверка админа. Календарь доступен всем
+    data = callback.data; state_data = await state.get_data(); settings = load_user_settings(callback.from_user.id)
+    if data == "cal_cancel":
+        await callback.answer("❌ Отменён"); await callback.message.delete()
+        await callback.message.answer("🤖 <b>SABY BOT</b>\nВыберите действие:", reply_markup=get_main_keyboard(), parse_mode="HTML")
+        await state.clear(); return
+    if data == "cal_today":
+        today = date.today(); await callback.message.edit_text("📅 Выберите дату:", reply_markup=await create_calendar(today.year, today.month))
+        await callback.answer(); return
+    if data.startswith("cal_prev_") or data.startswith("cal_next_"):
+        p = data.split("_"); y, m = int(p[2]), int(p[3])
+        await callback.message.edit_text("📅 Выберите дату:", reply_markup=await create_calendar(y, m))
+        await callback.answer(); return
+    if data.startswith("cal_select_"):
+        p = data.split("_"); y, m, d = str(p[2]), str(p[3]), str(p[4]); uid = callback.from_user.id
+        if not settings or not settings.get('login'):
+            await state.update_data(day=d.zfill(2), month=m.zfill(2), year=y)
+            await callback.answer("✅ Дата выбрана"); await callback.message.delete()
+            await callback.message.answer("🖥 <b>Выберите режим браузера:</b>", reply_markup=get_browser_mode_keyboard(), parse_mode="HTML")
+            await state.set_state(SetupState.waiting_for_browser_mode); return
+        if settings: l, pw, dp, hl = settings.get('login',''), settings.get('password_enc',''), settings.get('driver_path',''), settings.get('headless', False)
+        else: l, pw, dp, hl = '', '', '', False
+        save_user_settings(uid, l, pw, d.zfill(2), m.zfill(2), y, dp, hl)
+        await callback.answer("✅ Дата изменён!"); await callback.message.delete()
+        await callback.message.answer(f"✅ <b>Дата изменён!</b>\n{d.zfill(2)}.{m.zfill(2)}.{y}", reply_markup=get_main_keyboard(), parse_mode="HTML")
+        await state.clear(); return
+    await callback.answer()
+
+# 🔥 ИСПРАВЛЕННАЯ ФУНКЦИЯ cmd_run (ДОСТУПНА ВСЕМ)
+async def cmd_run(message: types.Message, state: FSMContext = None):
+    global bot
+    try:
+        # ✅ Убрана проверка админа. Любой пользователь может запустить бота для себя
+        settings = load_user_settings(message.from_user.id)
+        if not settings or not settings.get('login'):
+            await message.answer("❌ Сначала настройте: ⚙️ Настройки"); return
+        try:
+            password = decrypt_password(settings['password_enc'])
+            start_date = date(int(settings['year']), int(settings['month']), int(settings['day']))
+            headless = settings.get('headless', False)
+        except Exception as e: await message.answer(f"❌ Ошибка настроек: {e}"); return
+        comments = load_comments(message.from_user.id)
+        if message.from_user.id in active_threads and active_threads[message.from_user.id].is_alive():
+            await message.answer("⚠️ Уже запущен!"); return
+        await message.answer("🔄 <b>Бот запущен!</b>\nЛоги будут ниже 👇", parse_mode="HTML")
+        stop_event = threading.Event(); stop_events[message.from_user.id] = stop_event
+        loop = asyncio.get_running_loop()
+        thread = threading.Thread(target=run_bot_task, args=(message.from_user.id, settings['login'], password, settings.get('driver_path', ''), comments, start_date, headless, bot, loop, stop_event), daemon=True)
+        thread.start(); active_threads[message.from_user.id] = thread
+    except Exception as e:
+        logging.exception(f"❌ Ошибка в cmd_run: {e}")
+        await message.answer(f"❌ Ошибка запуска: {type(e).__name__}\n{e}")
+
+async def cmd_stop(message: types.Message):
+    # ✅ Убрана проверка админа. Пользователь останавливает свою задачу
+    if message.from_user.id in stop_events:
+        stop_events[message.from_user.id].set(); await message.answer("🛑 Остановлено")
+    else: await message.answer("❌ Не запущен")
+
+async def cmd_comments(message: types.Message):
+    # ✅ Убрана проверка админа
+    await message.answer("📝 Отправьте комментарий:\n<code>Этап: Текст</code>\nПример:\n<code>Выполнение: Формирование настроек</code>", parse_mode="HTML")
+
+
+# ══════════════════════════════════════════════════════════════════
+#  ЗАПУСК
+# ══════════════════════════════════════════════════════════════════
+async def main():
+    global bot; init_db()
+    bot = Bot(token=BOT_TOKEN); dp = Dispatcher(storage=MemoryStorage())
+    dp.message.register(cmd_start, Command("start")); dp.message.register(cmd_sdadmin, Command("sdadmin")); dp.message.register(cmd_sd, Command("sd"))
+    dp.message.register(process_admin_id, SetupState.waiting_for_admin_id)
+    dp.callback_query.register(process_settings_confirm, F.data.in_({"settings_confirm_yes", "settings_confirm_no"}))
+    dp.callback_query.register(process_settings_menu, F.data.in_({"change_login", "change_password", "change_date", "change_browser", "change_driver", "settings_back"}))
+    dp.callback_query.register(process_calendar, F.data.startswith("cal_"))
+    dp.message.register(cmd_settings, F.text == "⚙️ Настройки")
+    dp.message.register(cmd_run, F.text == "▶️ Запустить бота")
+    dp.message.register(cmd_stop, F.text == "🛑 Стоп"); dp.message.register(cmd_comments, F.text == "📝 Комментарии")
+    dp.message.register(handle_admin_panel, F.text.in_(["📊 Статистика", "👥 Пользователи", "📋 Логи", "↩️ Назад"]))
+    dp.message.register(process_login, SetupState.waiting_for_login); dp.message.register(process_password, SetupState.waiting_for_password)
+    dp.message.register(process_driver, SetupState.waiting_for_driver); dp.message.register(process_date, SetupState.waiting_for_date)
+    dp.callback_query.register(process_browser_mode, F.data.startswith("browser_"))
+    saved_id = get_admin_id()
+    print("🤖 Бот запущен..."); print(f"📋 ADMIN_ID: {saved_id if saved_id else 'НЕ НАСТРОЕН'}")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
